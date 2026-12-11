@@ -1,0 +1,236 @@
+import { defineHandler } from 'void';
+import { hydrateIssuesWithPeople } from '#server/assignees.ts';
+import { apiContext } from '#server/context.ts';
+import { recordActivity } from '#server/db.ts';
+import { deleteStoredFiles } from '#server/files.ts';
+import { json, nowSql, safeJsonParse } from '#server/http.ts';
+import { requireIssue, updateIssue } from '#server/issues.ts';
+import { deleteSearchIndex } from '#server/jp-search.ts';
+import { isGuestRole, visibleProjects } from '#server/projects.ts';
+import type { AttachmentRow, GithubEventRow, IssueCommentRow, IssueRow, IssueWatcherRow, UserRow } from '#server/types.ts';
+import { dispatchProjectWebhooks } from '#server/webhooks.ts';
+
+type StatusAndTypeColumns = {
+  status_name: string | null;
+  status_color: string | null;
+  issue_type_name: string | null;
+  issue_type_color: string | null;
+};
+
+type IssueDetail = IssueRow &
+  StatusAndTypeColumns & {
+    project_key: string;
+    project_name: string;
+    is_closed: number | null;
+    assignee_name: string | null;
+    assignee_handle: string | null;
+    assignee_color: string | null;
+    creator_name: string | null;
+    creator_handle: string | null;
+    creator_color: string | null;
+    category_name: string | null;
+    milestone_name: string | null;
+  };
+
+type IssueCommentItem = IssueCommentRow & {
+  user_name: string | null;
+  user_handle: string | null;
+  user_color: string | null;
+  star_count: number;
+};
+
+type ChildIssueItem = IssueRow &
+  StatusAndTypeColumns & {
+    is_closed: number | null;
+    assignee_name: string | null;
+    assignee_handle: string | null;
+    assignee_color: string | null;
+    creator_name: string | null;
+    category_name: string | null;
+    milestone_name: string | null;
+  };
+
+type WatcherItem = Pick<IssueWatcherRow, 'user_id'> & Pick<UserRow, 'name' | 'avatar_color'>;
+
+type RelationItem = Pick<IssueRow, 'id' | 'issue_key' | 'summary'> & StatusAndTypeColumns & { relation_id: number; relation_type: string };
+
+// GET /api/issues/:keyOrId
+export const GET = defineHandler(async (c) => {
+  const { env } = apiContext(c);
+  const { denied, user, issue, role } = await requireIssue(c);
+  if (denied) return denied;
+  const guest = isGuestRole(user, role);
+  const commentVisibilitySql = guest ? 'AND cm.is_internal = 0' : '';
+
+  // An issue can point at one of another project; its key and summary are shown only to a reader who can open that project.
+  const visible = visibleProjects(user, 'i.project_id');
+  const stmts: D1PreparedStatement[] = [
+    env.DB.prepare(
+      `SELECT i.*, p.project_key, p.name as project_name,
+              st.name as status_name, st.color as status_color, st.is_closed,
+              it.name as issue_type_name, it.color as issue_type_color,
+              u.name as assignee_name, u.user_id as assignee_handle, u.avatar_color as assignee_color,
+              cu.name as creator_name, cu.user_id as creator_handle, cu.avatar_color as creator_color,
+              c.name as category_name,
+              m.name as milestone_name
+       FROM issues i
+       JOIN projects p ON p.id = i.project_id
+       LEFT JOIN statuses st ON st.id = i.status_id
+       LEFT JOIN issue_types it ON it.id = i.issue_type_id
+       LEFT JOIN users u ON u.id = i.assignee_id
+       LEFT JOIN users cu ON cu.id = i.created_by
+       LEFT JOIN categories c ON c.id = i.category_id
+       LEFT JOIN milestones m ON m.id = i.milestone_id
+       WHERE i.id = ?`
+    ).bind(issue.id),
+    env.DB.prepare(
+      `SELECT cm.*, u.name as user_name, u.user_id as user_handle, u.avatar_color as user_color,
+              COALESCE(sc.star_count, 0) as star_count
+       FROM issue_comments cm
+       LEFT JOIN users u ON u.id = cm.created_by
+       LEFT JOIN (
+         SELECT target_id, COUNT(*) AS star_count
+         FROM stars
+         WHERE target_type = 'comment' AND target_id IN (SELECT id FROM issue_comments WHERE issue_id = ?)
+         GROUP BY target_id
+       ) sc ON sc.target_id = cm.id
+       WHERE cm.issue_id = ? ${commentVisibilitySql}
+       ORDER BY cm.created_at ASC`
+    ).bind(issue.id, issue.id),
+    env.DB.prepare(
+      `SELECT i.*, st.name as status_name, st.color as status_color, st.is_closed,
+              it.name as issue_type_name, it.color as issue_type_color,
+              u.name as assignee_name, u.user_id as assignee_handle, u.avatar_color as assignee_color,
+              cu.name as creator_name, c.name as category_name, m.name as milestone_name
+       FROM issues i
+       LEFT JOIN statuses st ON st.id = i.status_id
+       LEFT JOIN issue_types it ON it.id = i.issue_type_id
+       LEFT JOIN users u ON u.id = i.assignee_id
+       LEFT JOIN users cu ON cu.id = i.created_by
+       LEFT JOIN categories c ON c.id = i.category_id
+       LEFT JOIN milestones m ON m.id = i.milestone_id
+       WHERE i.parent_issue_id = ? AND ${visible.sql}
+       ORDER BY i.key_id ASC`
+    ).bind(issue.id, ...visible.params),
+    env.DB.prepare(
+      `SELECT a.*, u.name as uploader_name
+       FROM attachments a LEFT JOIN users u ON u.id = a.uploaded_by
+       WHERE a.issue_id = ? ORDER BY a.created_at DESC`
+    ).bind(issue.id),
+    env.DB.prepare(
+      `SELECT w.user_id, u.name, u.avatar_color FROM issue_watchers w JOIN users u ON u.id = w.user_id WHERE w.issue_id = ?`
+    ).bind(issue.id),
+    env.DB.prepare("SELECT COUNT(*) as c FROM stars WHERE target_type = 'issue' AND target_id = ?").bind(issue.id),
+    env.DB.prepare(
+      `SELECT ge.* FROM github_event_issues gei
+       JOIN github_events ge ON ge.id = gei.event_id
+       WHERE gei.project_id = ? AND gei.issue_key = UPPER(?)
+       ORDER BY ge.created_at DESC LIMIT 20`
+    ).bind(issue.project_id, issue.issue_key),
+    env.DB.prepare(
+      `SELECT r.id as relation_id, r.relation_type, i.id, i.issue_key, i.summary,
+              st.name as status_name, st.color as status_color,
+              it.name as issue_type_name, it.color as issue_type_color
+       FROM issue_relations r
+       JOIN issues i ON i.id = r.related_issue_id
+       LEFT JOIN statuses st ON st.id = i.status_id
+       LEFT JOIN issue_types it ON it.id = i.issue_type_id
+       WHERE r.issue_id = ? AND ${visible.sql}
+       UNION ALL
+       SELECT r.id as relation_id, r.relation_type, i.id, i.issue_key, i.summary,
+              st.name as status_name, st.color as status_color,
+              it.name as issue_type_name, it.color as issue_type_color
+       FROM issue_relations r
+       JOIN issues i ON i.id = r.issue_id
+       LEFT JOIN statuses st ON st.id = i.status_id
+       LEFT JOIN issue_types it ON it.id = i.issue_type_id
+       WHERE r.related_issue_id = ? AND r.issue_id != r.related_issue_id AND ${visible.sql}`
+    ).bind(issue.id, ...visible.params, issue.id, ...visible.params),
+  ];
+  const muteIdx =
+    stmts.push(
+      env.DB.prepare('SELECT 1 AS muted FROM issue_notification_mutes WHERE issue_id = ? AND user_id = ?').bind(issue.id, user.id)
+    ) - 1;
+  const parentIdx = issue.parent_issue_id
+    ? stmts.push(
+        env.DB.prepare(`SELECT i.id, i.issue_key, i.summary FROM issues i WHERE i.id = ? AND ${visible.sql}`).bind(
+          issue.parent_issue_id,
+          ...visible.params
+        )
+      ) - 1
+    : -1;
+  stmts.push(
+    env.DB.prepare(
+      `INSERT INTO recently_viewed (user_id, target_type, target_id, viewed_at)
+       VALUES (?, 'issue', ?, ?)
+       ON CONFLICT(user_id, target_type, target_id) DO UPDATE SET viewed_at = excluded.viewed_at`
+    ).bind(user.id, issue.id, nowSql())
+  );
+
+  const batchRes = await env.DB.batch(stmts);
+  const detail = batchRes[0].results[0] as IssueDetail | undefined;
+  const comments = batchRes[1].results as IssueCommentItem[];
+  const children = batchRes[2].results as ChildIssueItem[];
+  const attachments = batchRes[3].results as (AttachmentRow & { uploader_name: string | null })[];
+  const watcherList = batchRes[4].results as WatcherItem[];
+  const starRow = batchRes[5].results[0] as { c: number } | undefined;
+  const ghEvents = batchRes[6].results as GithubEventRow[];
+  const relations = batchRes[7].results as RelationItem[];
+  const isMuted = batchRes[muteIdx].results.length > 0;
+  const parent =
+    parentIdx !== -1 ? ((batchRes[parentIdx].results[0] as Pick<IssueRow, 'id' | 'issue_key' | 'summary'> | undefined) ?? null) : null;
+
+  const [hydratedDetail, ...hydratedChildren] = await hydrateIssuesWithPeople(env.DB, [detail!, ...children]);
+
+  return json({
+    issue: {
+      ...hydratedDetail,
+      custom_fields: safeJsonParse(hydratedDetail.custom_fields_json, {}),
+      star_count: starRow?.c || 0,
+      is_watching: watcherList.some((w) => w.user_id === user.id),
+      is_muted: isMuted,
+    },
+    comments: comments.map((cm) => ({
+      ...cm,
+      change_log: safeJsonParse(cm.change_log_json, []),
+    })),
+    children: hydratedChildren,
+    parent,
+    attachments,
+    watchers: watcherList,
+    githubEvents: ghEvents,
+    relations,
+  });
+});
+
+// PATCH /api/issues/:keyOrId
+export const PATCH = defineHandler(async (c) => {
+  const { request, env, ctx } = apiContext(c);
+  const { denied, user, issue, role } = await requireIssue(c);
+  if (denied) return denied;
+  return updateIssue(request, env, ctx, user, issue, role);
+});
+
+// DELETE /api/issues/:keyOrId
+export const DELETE = defineHandler(async (c) => {
+  const { env, ctx } = apiContext(c);
+  const { denied, user, issue } = await requireIssue(c);
+  if (denied) return denied;
+
+  await recordActivity(env.DB, {
+    projectId: issue.project_id,
+    type: 4,
+    content: { issue_key: issue.issue_key, summary: issue.summary },
+    userId: user.id,
+  });
+  await deleteStoredFiles(env, 'issue_id = ?', [issue.id]);
+  await deleteSearchIndex(env.DB, 'issue', issue.id);
+  await env.DB.prepare('DELETE FROM issues WHERE id = ?').bind(issue.id).run();
+  dispatchProjectWebhooks(env, ctx, {
+    projectId: issue.project_id,
+    event: 'issue.deleted',
+    actor: user,
+    payload: { issue_key: issue.issue_key, summary: issue.summary },
+  });
+  return json({ ok: true });
+});

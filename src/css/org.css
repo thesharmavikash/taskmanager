@@ -1,0 +1,104 @@
+/* Organization Settings & Toggle Switches */
+.org-layout {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: 24px;
+  align-items: start;
+}
+@media (max-width: 860px) {
+  .org-layout {
+    grid-template-columns: 1fr;
+  }
+}
+.org-sidebar {
+  padding: 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.org-sidebar-title {
+  padding: 6px 12px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #666;
+  border-bottom: 1px solid #ececec;
+  margin-bottom: 6px;
+}
+.org-nav-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 9px 12px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #333;
+  font-size: 13px;
+  cursor: pointer;
+}
+.org-nav-item:hover {
+  background: var(--brand-tint);
+  color: var(--link);
+}
+.org-nav-item.active {
+  background: var(--brand-tint);
+  color: var(--link);
+  font-weight: 700;
+}
+.org-main {
+  min-width: 0;
+}
+.org-section-title {
+  margin: 0 0 14px;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text-heading);
+}
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid #efefef;
+}
+.toggle-row:last-child {
+  border-bottom: none;
+}
+.toggle-switch {
+  position: relative;
+  display: inline-block;
+  width: 40px;
+  height: 22px;
+  flex-shrink: 0;
+}
+.toggle-switch input {
+  opacity: 0;
+  width: 0;
+  height: 0;
+}
+.toggle-slider {
+  position: absolute;
+  cursor: pointer;
+  inset: 0;
+  background: #cccccc;
+  border-radius: 22px;
+  transition: background 0.16s;
+}
+.toggle-slider::before {
+  content: '';
+  position: absolute;
+  height: 16px;
+  width: 16px;
+  left: 3px;
+  bottom: 3px;
+  background: #ffffff;
+  border-radius: 50%;
+  transition: transform 0.16s;
+}
+.toggle-switch input:checked + .toggle-slider {
+  background: var(--brand-primary);
+}
+.toggle-switch input:checked + .toggle-slider::before {
+  transform: translateX(18px);
+}

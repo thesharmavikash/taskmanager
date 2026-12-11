@@ -1,0 +1,84 @@
+import { beforeAll, describe, it, setDefaultTimeout } from 'bun:test';
+import assert from 'node:assert/strict';
+import { OPERATIONS } from '../../spec/operations.ts';
+import { VERSION } from '../../spec/version.ts';
+import { SERVER_HOOK_TIMEOUT_MS, previewServer } from '../helpers/server.ts';
+
+// Requests to a cold server can take longer than the 5 s default.
+setDefaultTimeout(30_000);
+
+describe('production build', () => {
+  let baseUrl: string;
+
+  beforeAll(async () => {
+    baseUrl = await previewServer();
+  }, SERVER_HOOK_TIMEOUT_MS);
+
+  it('serves the SPA shell with its bundled stylesheet and script', async () => {
+    const page = await fetch(`${baseUrl}/`);
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get('X-Frame-Options'), 'DENY');
+    assert.equal(page.headers.get('X-Content-Type-Options'), 'nosniff');
+    assert.match(page.headers.get('Content-Security-Policy') ?? '', /script-src 'self'/);
+    const html = await page.text();
+    assert.ok(html.includes('Tasklog'));
+
+    const cssHref = html.match(/href="(\/assets\/[^"]+\.css)"/)?.[1];
+    assert.ok(cssHref, 'Expected a bundled stylesheet link in index.html');
+    const css = await fetch(`${baseUrl}${cssHref}`);
+    assert.equal(css.status, 200);
+    assert.ok((await css.text()).toLowerCase().replaceAll(' ', '').includes('--sidebar-bg:#4655c4'));
+
+    const scriptSrc = html.match(/src="(\/assets\/[^"]+\.js)"/)?.[1];
+    assert.ok(scriptSrc, 'Expected a bundled script in index.html');
+    const script = await fetch(`${baseUrl}${scriptSrc}`);
+    assert.equal(script.status, 200);
+    assert.ok((script.headers.get('Content-Type') ?? '').includes('javascript'));
+  });
+
+  it('downloads the Mermaid renderer only when a page asks for it', async () => {
+    type Chunk = { imports?: string[]; dynamicImports?: string[] };
+    const manifest = await (await fetch(`${baseUrl}/.vite/manifest.json`)).json<Record<string, Chunk>>();
+    const loaded = new Set(['index.html', 'src/markdown.ts']);
+    for (const key of loaded) for (const dep of manifest[key].imports ?? []) loaded.add(dep);
+    const eagerMermaid = [...loaded].filter((key) => key.includes('mermaid'));
+    assert.deepEqual(eagerMermaid, []);
+    assert.deepEqual(manifest['src/markdown.ts'].dynamicImports, ['src/mermaid-diagram.ts']);
+  });
+
+  it('falls back to the SPA shell for page URLs and runs the API worker', async () => {
+    const deepLink = await fetch(`${baseUrl}/projects/TASK/board`);
+    assert.equal(deepLink.status, 200);
+    assert.ok((await deepLink.text()).includes('<title>Tasklog'));
+
+    const health = await fetch(`${baseUrl}/api/health`);
+    assert.equal(health.status, 200);
+    assert.equal((await health.json<{ status: string }>()).status, 'ok');
+
+    const missing = await fetch(`${baseUrl}/api/no-such-endpoint`);
+    assert.equal(missing.status, 404);
+    assert.equal((await missing.json<{ error: { code: string } }>()).error.code, 'NOT_FOUND');
+  });
+
+  it('serves the API reference and the MCP endpoint from the worker', async () => {
+    const spec = await fetch(`${baseUrl}/api/openapi.json`);
+    assert.equal(spec.status, 200);
+    const document = await spec.json<{ info: { version: string }; servers: { url: string }[]; paths: Record<string, unknown> }>();
+    assert.equal(document.info.version, VERSION);
+    assert.deepEqual(document.servers, [{ url: baseUrl }]);
+    assert.equal(Object.keys(document.paths).length, new Set(OPERATIONS.map((op) => op.path)).size);
+
+    const docs = await fetch(`${baseUrl}/api/docs`);
+    assert.equal(docs.status, 200);
+    assert.ok((await docs.text()).includes('Tasklog API リファレンス'));
+
+    // This database has no user to sign in as. A refusal still shows that the endpoint, which loads every other route, is in the bundle.
+    const refused = await fetch(`${baseUrl}/api/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }),
+    });
+    assert.equal(refused.status, 401);
+    assert.equal((await refused.json<{ error: { code: string } }>()).error.code, 'UNAUTHORIZED');
+  });
+});

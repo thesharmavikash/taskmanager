@@ -1,0 +1,1083 @@
+import type { Field, FieldType, Fields, Group, Lookup, Method, Operation } from './types.ts';
+
+const f = (type: FieldType, description: string, extra?: Partial<Field>): Field =>
+  extra ? { type, description, ...extra } : { type, description };
+const str = (d: string, e?: Partial<Field>) => f('string', d, e);
+const int = (d: string, e?: Partial<Field>) => f('integer', d, e);
+const num = (d: string, e?: Partial<Field>) => f('number', d, e);
+const bool = (d: string, e?: Partial<Field>) => f('boolean', d, e);
+const list = (d: string, e?: Partial<Field>) => f('string[]', d, e);
+const obj = (d: string, e?: Partial<Field>) => f('object', d, e);
+const reqStr = (d: string, e?: Partial<Field>) => f('string', d, e ? { ...e, required: true } : { required: true });
+const reqInt = (d: string, e?: Partial<Field>) => f('integer', d, e ? { ...e, required: true } : { required: true });
+const lk = (type: FieldType, d: string, lookup: Lookup, arg?: string, extra?: Partial<Field>) =>
+  f(type, d, { lookup, ...(arg ? { arg } : undefined), ...extra });
+const id = (what: string, lookup?: Lookup): Field => reqInt(`${what}のID`, lookup ? { lookup } : undefined);
+
+const ROLES = ['admin', 'member', 'guest'] as const;
+const THEMES = ['indigo', 'teal', 'emerald', 'charcoal', 'rose', 'navy', 'sky', 'forest', 'lavender', 'warm-orange'] as const;
+const ACTIVITY_FILTERS = ['all', 'issue', 'comment', 'wiki', 'file', 'git'] as const;
+const WEBHOOK_FORMATS = ['json', 'slack', 'discord'] as const;
+const WEBHOOK_EVENTS =
+  '通知するイベント。issue.created / issue.updated / issue.commented / issue.deleted / wiki.created / wiki.updated / file.uploaded。省略時はすべて';
+
+const project = reqStr('プロジェクトキー（例: TASK）またはプロジェクトID', { short: 'p' });
+const issue = reqStr('課題キー（例: TASK-12）または課題ID');
+const wiki = reqStr('Wiki ページのIDまたはページ名');
+const resolution = lk('integer', '完了理由（0: 対応済み、1: 対応しない、2: 無効、3: 重複、4: 再現しない）', 'resolution', 'resolution');
+const wikiTags = list('タグ');
+const docBase: Fields = {
+  content: str('本文（Markdown）'),
+  parent_id: int('親ドキュメントのID', { arg: 'parent' }),
+  icon: str('アイコン名'),
+};
+const projectBase: Fields = {
+  description: str('説明'),
+  icon_color: str('アイコンの色（#RRGGBB）'),
+  theme: str('テーマ', { enum: THEMES }),
+  chart_enabled: bool('チャートを使う'),
+  subtasking_enabled: bool('親子課題を使う'),
+  wiki_enabled: bool('Wiki を使う'),
+  files_enabled: bool('ファイル共有を使う'),
+  git_enabled: bool('Git（GitHub 連携）を使う'),
+};
+const issueFields: Fields = {
+  description: str('詳細（Markdown）。@ユーザーID でメンション、TASK-12 で課題へ自動リンク'),
+  issue_type_id: lk('integer', '種別', 'issueType', 'issue_type'),
+  status_id: lk('integer', '状態', 'status', 'status'),
+  priority_id: lk('integer', '優先度（2: 高、3: 中、4: 低）', 'priority', 'priority'),
+  assignee_id: lk('integer', '担当者', 'user', 'assignee'),
+  assignee_ids: lk('integer[]', '担当者（複数指定可。先頭が主担当者）', 'user', 'assignees'),
+  reviewer_ids: lk('integer[]', '確認者（複数指定可）', 'user', 'reviewers'),
+  ball_holder_id: lk('integer', 'ボール持ち', 'user', 'ball_holder'),
+  category_id: lk('integer', 'カテゴリー', 'category', 'category'),
+  milestone_id: lk('integer', 'マイルストーン', 'milestone', 'milestone'),
+  parent_issue_id: lk('integer', '親課題', 'issue', 'parent_issue'),
+  start_date: str('開始日（YYYY-MM-DD）'),
+  due_date: str('期限日（YYYY-MM-DD）'),
+  start_time: str('開始時刻（HH:MM。開始日があるときだけ。空文字で外す）'),
+  due_time: str('期限時刻（HH:MM。期限日があるときだけ。空文字で外す）'),
+  estimated_hours: num('予定時間'),
+  actual_hours: num('実績時間'),
+  custom_fields: obj('カスタム属性の値（属性ID をキーにしたオブジェクト）'),
+  notify_user_ids: lk('integer[]', 'お知らせするユーザー', 'user', 'notify'),
+};
+const repoSettings: Fields = {
+  display_name: str('表示名。省略時は owner/repo'),
+  default_branch: str('デフォルトブランチ。省略時は main'),
+  access_token: str(
+    'GitHub Personal Access Token（プライベートリポジトリの場合）。空のときはスペース共通トークン、次に環境変数 GITHUB_TOKEN を使う'
+  ),
+  webhook_secret: str('GitHub Webhook の Secret。設定すると署名（HMAC-SHA256）を検証する'),
+  auto_close_issues: bool('コミットや PR の fixes TASK-12 で課題を自動完了する。省略時は有効'),
+};
+
+const P: Fields = { project };
+const IS: Fields = { issue };
+const RP: Fields = { project, repo: id('連携リポジトリ') };
+const US: Fields = { user: id('ユーザー') };
+const P_WH: Fields = { project, webhook: id('Webhook') };
+const P_REC: Fields = { project, rule: id('繰り返しタスク') };
+const P_WIKI: Fields = { project, wiki };
+const P_DOC: Fields = { project, document: id('ドキュメント') };
+const AT: Fields = { attachment: id('ファイル') };
+const FSHARE_TOKEN: Fields = { token: reqStr('ファイルの共有リンクのトークン') };
+const P_COMMENT: Fields = { issue, comment: id('コメント') };
+const TEAM_P: Fields = { team: id('チーム') };
+
+const AUTH = '/api/auth';
+const ME = '/api/users/me';
+const PJ = '/api/projects/{project}';
+const ISS = '/api/issues/{issue}';
+const WH = `${PJ}/webhooks`;
+const WH_ITEM = `${WH}/{webhook}`;
+const REC = `${PJ}/recurring-issues`;
+const REC_ITEM = `${REC}/{rule}`;
+const RECURRING_FREQUENCIES = ['daily', 'weekly', 'monthly'] as const;
+const recurringFields: Fields = {
+  description_template: str('詳細のひな形（Markdown）。{{date}} / {{year}} / {{month}} / {{day}} / {{weekday}} が使える'),
+  issue_type_id: issueFields.issue_type_id,
+  priority_id: issueFields.priority_id,
+  assignee_id: issueFields.assignee_id,
+  category_id: issueFields.category_id,
+  milestone_id: issueFields.milestone_id,
+  interval_value: int('繰り返し間隔（1〜52）。省略時は 1'),
+  day_of_week: int('曜日（weekly のとき 0: 日〜6: 土）'),
+  day_of_month: int('実行日（monthly のとき 1〜31。短い月では月末に丸める）'),
+  run_hour: int('実行時刻（0〜23）。省略時は 9'),
+  timezone: str('IANA タイムゾーン（例: Asia/Tokyo）。省略時は Asia/Tokyo'),
+  due_offset_days: int('実行日から期限日までの日数（0〜365）。未指定で期限日なし'),
+  active: bool('有効にする。省略時は有効'),
+};
+const GIT = `${PJ}/git/repos`;
+const GIT_ITEM = `${GIT}/{repo}`;
+const WIKI_ITEM = `${PJ}/wikis/{wiki}`;
+const DOC_ITEM = `${PJ}/documents/{document}`;
+const ATT = '/api/attachments/{attachment}';
+const ORG_U = '/api/org/users/{user}';
+const SCIM = '/api/scim/v2/Users';
+const SCIM_U = `${SCIM}/{user}`;
+const SCIM_DESC = 'Authorization: Bearer に SCIM のトークンを付けて呼び出す。';
+
+type OpExtra = Partial<Omit<Operation, 'id' | 'group' | 'method' | 'path' | 'summary'>>;
+type SectionOp = Omit<Operation, 'group'>;
+
+const op = (method: Method, id: string, path: string, summary: string, extra?: OpExtra): SectionOp => ({
+  id,
+  method,
+  path,
+  summary,
+  access: 'user',
+  ...(method === 'DELETE' ? { destructive: true } : undefined),
+  ...extra,
+});
+const get = (id: string, path: string, summary: string, extra?: OpExtra) => op('GET', id, path, summary, extra);
+const post = (id: string, path: string, summary: string, extra?: OpExtra) => op('POST', id, path, summary, extra);
+const patch = (id: string, path: string, summary: string, extra?: OpExtra) => op('PATCH', id, path, summary, extra);
+const put = (id: string, path: string, summary: string, extra?: OpExtra) => op('PUT', id, path, summary, extra);
+const del = (id: string, path: string, summary: string, extra?: OpExtra) => op('DELETE', id, path, summary, extra);
+const pj = (method: Method, id: string, subpath: string, summary: string, extra?: OpExtra) =>
+  op(method, id, `${PJ}${subpath}`, summary, { params: P, ...extra });
+const ls = (rows: string, ...columns: string[]) => ({ rows, columns });
+
+const section = (id: string, title: string, description: string, ops: SectionOp[]) => ({
+  group: { id, title, description },
+  ops: ops.map((item): Operation => ({ group: id, ...item })),
+});
+
+const SECTIONS = [
+  section('auth', '認証・アカウント', 'ログイン、ユーザー登録、自分のアカウントと API キー。', [
+    post('auth.login', `${AUTH}/login`, 'メールアドレス（またはユーザーID）とパスワードでログインする', {
+      description: 'セッション Cookie を発行し、ユーザー情報と API キーを返す。',
+      access: 'public',
+      body: { email: reqStr('メールアドレスまたはユーザーID'), password: reqStr('パスワード') },
+    }),
+    post('auth.logout', `${AUTH}/logout`, 'ログアウトする', { access: 'public' }),
+    post('auth.register', `${AUTH}/register`, 'ユーザーを登録する', {
+      description: '最初に登録したユーザーが管理者になる。以降はスペース設定で新規登録が許可されている場合のみ使える。',
+      access: 'public',
+      body: {
+        email: reqStr('メールアドレス'),
+        name: reqStr('氏名'),
+        password: reqStr('パスワード（6文字以上）'),
+        user_id: str('ユーザーID。省略時はメールアドレスから決まる'),
+      },
+    }),
+    get('auth.me', `${AUTH}/me`, '認証中のユーザーとスペースの基本情報を取得する', {
+      description: '未認証でも 200 を返し、その場合 user は null になる。',
+      access: 'public',
+      cli: 'user me',
+      tool: 'get_myself',
+      secret: ['user.api_key'],
+    }),
+    get('auth.bootstrap', '/api/bootstrap', '画面の初期表示に使う情報を取得する', {
+      description: 'GET /api/auth/me と同じ内容を返す。',
+      access: 'public',
+    }),
+    patch('auth.updateMe', ME, '自分のプロフィールを更新する、または API キーを再発行する', {
+      body: {
+        name: str('氏名'),
+        avatar_color: str('アバターの色（#RRGGBB）'),
+        password: str('新しいパスワード（6文字以上）'),
+        email_notifications: bool('メール通知を受け取る'),
+        regenerateApiKey: bool('true で API キーを再発行する。古いキーは使えなくなる'),
+      },
+    }),
+    get('auth.ssoLogin', `${AUTH}/sso/login`, 'SSO（OIDC）のログイン画面へリダイレクトする', {
+      access: 'public',
+      produces: 'text/html',
+    }),
+    get('auth.ssoCallback', `${AUTH}/sso/callback`, 'SSO（OIDC）のコールバックを受け取り、セッションを発行する', {
+      access: 'public',
+      query: { code: reqStr('認可コード'), state: reqStr('state') },
+      produces: 'text/html',
+    }),
+    get('auth.inviteInfo', `${AUTH}/invite`, '招待トークンの対象ユーザー情報を取得する', {
+      access: 'public',
+      query: { token: reqStr('招待トークン') },
+    }),
+    post('auth.acceptInvite', `${AUTH}/invite`, '招待リンクからパスワードを設定して参加する', {
+      access: 'public',
+      body: { token: reqStr('招待トークン'), password: reqStr('パスワード') },
+    }),
+    post('auth.mfaVerify', `${AUTH}/mfa`, '2段階認証の確認コードまたはリカバリーコードを検証する', {
+      access: 'public',
+      body: { mfa_token: reqStr('MFA チャレンジトークン'), code: reqStr('確認コードまたはリカバリーコード') },
+    }),
+    post('auth.requestPasswordReset', `${AUTH}/password-reset`, 'パスワード再設定メールの送信を依頼する', {
+      access: 'public',
+      body: { email: reqStr('登録メールアドレス') },
+    }),
+    post('auth.confirmPasswordReset', `${AUTH}/password-reset/confirm`, '再設定トークンで新しいパスワードを設定する', {
+      access: 'public',
+      body: { token: reqStr('再設定トークン'), password: reqStr('新しいパスワード') },
+    }),
+    get('users.loginHistory', `${ME}/login-history`, '自分のログイン履歴（過去30日）を取得する'),
+    get('users.listApiKeys', `${ME}/api-keys`, '自分の個人 API キー一覧を取得する'),
+    post('users.createApiKey', `${ME}/api-keys`, '新しい個人 API キーを発行する', {
+      body: { memo: str('メモ'), expires_at: str('有効期限（ISO 日時）') },
+    }),
+    del('users.deleteApiKey', `${ME}/api-keys/{key}`, '自分の個人 API キーを削除する', { params: { key: id('API キー') } }),
+    get('users.mfaStatus', `${ME}/mfa`, '自分の2段階認証の設定状態を取得する'),
+    post('users.mfaSetup', `${ME}/mfa/setup`, '2段階認証のシークレットと QR コード URL を生成する'),
+    post('users.mfaEnable', `${ME}/mfa/enable`, '確認コードを検証して2段階認証を有効化する', {
+      body: { code: reqStr('確認コード') },
+    }),
+    post('users.mfaDisable', `${ME}/mfa/disable`, 'パスワードを確認して2段階認証を無効化する', {
+      body: { password: reqStr('現在のパスワード') },
+    }),
+    post('users.mfaRecoveryCodes', `${ME}/mfa/recovery-codes`, '2段階認証のリカバリーコードを再発行する'),
+  ]),
+
+  section('space', 'スペース', 'スペース設定、ユーザー、チーム、横断検索、ダッシュボード、ガントチャート。', [
+    get('space.health', '/api/health', '稼働状況を確認する', { access: 'public' }),
+    get('space.openapi', '/api/openapi.json', 'この API の OpenAPI 3.1 ドキュメントを取得する', { access: 'public' }),
+    get('space.docs', '/api/docs', 'API リファレンス（HTML）を表示する', { access: 'public', produces: 'text/html' }),
+    post('space.mcp', '/api/mcp', 'MCP（Model Context Protocol）の Streamable HTTP エンドポイント', {
+      description:
+        'JSON-RPC 2.0 のメッセージを受け取り、application/json で応答する。ステートレスで、サーバーからの通知ストリームは提供しない。',
+      query: {
+        toolsets: str('公開するツールセットをカンマ区切りで絞り込む（例: issue,wiki）。省略時はすべて'),
+        readOnly: str('1 を指定すると参照系のツールだけを公開する'),
+      },
+    }),
+    get('space.get', '/api/space', 'スペース設定を取得する', { cli: 'space view' }),
+    patch('space.update', '/api/space', 'スペース設定を更新する', {
+      access: 'admin',
+      body: {
+        space_name: str('スペース名'),
+        theme: str('既定のテーマ', { enum: THEMES }),
+        allow_signup: bool('新規ユーザー登録を許可する'),
+        github_default_token: str('スペース共通の GitHub トークン'),
+      },
+    }),
+    get('space.usage', '/api/space/usage', 'プロジェクト数・課題数・ストレージ使用量を取得する', { cli: 'space usage' }),
+    get('users.list', '/api/users', 'ユーザー一覧を取得する', {
+      cli: 'user list',
+      tool: 'list_users',
+      list: ls('users', 'id', 'user_id', 'name', 'email', 'role'),
+    }),
+    post('users.create', '/api/users', 'ユーザーを追加する', {
+      access: 'admin',
+      body: {
+        email: reqStr('メールアドレス'),
+        name: reqStr('氏名'),
+        password: str('初期パスワード'),
+        role: str('権限', { enum: ROLES }),
+        user_id: str('ユーザーID。省略時はメールアドレスから決まる'),
+        avatar_color: str('アバターの色（#RRGGBB）'),
+      },
+      cli: 'user add',
+    }),
+    get('teams.list', '/api/teams', 'チーム一覧を取得する', {
+      cli: 'team list',
+      list: ls('teams', 'id', 'name', 'description'),
+    }),
+    post('teams.create', '/api/teams', 'チームを作成する', {
+      body: {
+        name: reqStr('チーム名'),
+        description: str('説明'),
+        member_ids: lk('integer[]', 'メンバーにするユーザー', 'user', 'members'),
+      },
+      cli: 'team add',
+    }),
+    del('teams.delete', '/api/teams/{team}', 'チームを削除する', { params: TEAM_P, cli: 'team remove' }),
+    post('teams.addMember', '/api/teams/{team}/members', 'チームにメンバーを追加する', {
+      params: TEAM_P,
+      body: { user_id: reqInt('ユーザー', { arg: 'user', lookup: 'user' }) },
+    }),
+    del('teams.removeMember', '/api/teams/{team}/members/{user}', 'チームからメンバーを外す', {
+      params: { team: id('チーム'), user: id('メンバー') },
+    }),
+    get('space.search', '/api/search', '課題・Wiki・プロジェクトを横断検索する', {
+      query: { q: reqStr('検索キーワード', { arg: 'query', positional: true }) },
+      cli: 'search',
+      tool: 'search',
+    }),
+    get('space.searchIssues', '/api/search/issues', '参加プロジェクトを横断して課題を条件検索・CSV 出力する', {
+      query: {
+        keyword: str('検索キーワード'),
+        sort: str('並び替えキー'),
+        order: str('並び順（asc / desc）'),
+        offset: int('取得開始位置'),
+        count: int('取得件数（1〜100）'),
+        format: str('csv を指定すると CSV で返す', { enum: ['csv'] }),
+      },
+    }),
+    get('space.searchQuick', '/api/search/quick', '課題・Wiki・ドキュメント・プロジェクトを高速横断検索する', {
+      query: {
+        q: reqStr('検索キーワード'),
+        limit: int('最大取得件数（1〜50）'),
+      },
+    }),
+    get('space.searchStatuses', '/api/search/statuses', '横断検索の絞り込みに使える状態名一覧を取得する'),
+    get('space.dashboard', '/api/dashboard', 'ダッシュボード（自分の課題、件数、最近の更新）を取得する', {
+      query: {
+        myFilter: str('自分の課題の絞り込み。省略時は assigned', {
+          arg: 'my_filter',
+          enum: ['assigned', 'reviewing', 'ball_holder', 'created', 'watching'],
+        }),
+        dueFilter: str('期限の絞り込み。省略時は all', { arg: 'due_filter', enum: ['all', '4days', 'today', 'overdue'] }),
+        activityFilter: str('最近の更新の絞り込み。省略時は all', { arg: 'activity_filter', enum: ACTIVITY_FILTERS }),
+      },
+      cli: 'dashboard',
+      tool: 'get_dashboard',
+    }),
+    get('space.calendar', '/api/dashboard/calendar.ics', '自分の課題の期限を iCalendar 形式で取得する', { produces: 'text/calendar' }),
+    get('space.recent', '/api/recent', '最近見た課題と Wiki を取得する'),
+    get('space.watchlist', '/api/watchlist', 'ウォッチ中の課題を取得する', {
+      cli: 'issue watching',
+      tool: 'list_watched_issues',
+      list: ls('items', 'issue_key', 'status_name', 'due_date', 'summary'),
+    }),
+    post('space.star', '/api/stars', 'スターを付ける', {
+      body: {
+        target_type: reqStr('対象の種類', { enum: ['issue', 'comment', 'wiki', 'activity'] }),
+        target_id: reqInt('対象のID'),
+      },
+    }),
+    get('space.gantt', '/api/gantt', 'ガントチャート用に、開始日・期限日つきの課題をプロジェクト横断で取得する', {
+      query: {
+        projects: str('プロジェクトキーをカンマ区切りで指定。省略時は参加中のすべて'),
+        assigneeId: lk('string', '担当者', 'user', 'assignee'),
+        issueTypeId: int('種別ID', { arg: 'issue_type_id' }),
+        categoryId: int('カテゴリーID', { arg: 'category_id' }),
+        milestoneId: int('マイルストーンID', { arg: 'milestone_id' }),
+        statusIds: str('状態IDをカンマ区切りで指定', { arg: 'status_ids' }),
+        includeClosed: str('false を指定すると完了した課題を除く', { arg: 'include_closed', enum: ['true', 'false'] }),
+      },
+      cli: 'gantt',
+      tool: 'get_gantt',
+      list: ls('issues', 'issue_key', 'status_name', 'assignee_name', 'start_date', 'due_date', 'summary'),
+    }),
+    get('filters.list', '/api/filters', '保存済みの検索条件を取得する', { list: ls('filters', 'id', 'project_key', 'name') }),
+    post('filters.create', '/api/filters', '検索条件を保存する', {
+      body: { name: reqStr('名前'), project_id: int('プロジェクトID'), query: obj('検索条件') },
+    }),
+    del('filters.delete', '/api/filters/{filter}', '保存済みの検索条件を削除する', { params: { filter: id('検索条件') } }),
+  ]),
+
+  section('notification', 'お知らせ', '自分宛てのお知らせ。', [
+    get('notifications.list', '/api/notifications', '自分宛てのお知らせ（最新50件）を取得する', {
+      query: {
+        tab: str('表示タブ。省略時は active', { enum: ['active', 'snoozed', 'mentions'] }),
+      },
+      cli: 'notification list',
+      tool: 'list_notifications',
+      list: ls('notifications', 'id', 'is_read', 'reason', 'issue_key', 'issue_summary', 'sender_name', 'created_at'),
+    }),
+    post('notifications.read', '/api/notifications/{notification}/read', 'お知らせを既読にする', {
+      params: { notification: id('お知らせ') },
+      cli: 'notification read',
+      tool: 'mark_notification_read',
+    }),
+    post('notifications.readAll', '/api/notifications/read-all', 'すべてのお知らせを既読にする', {
+      cli: 'notification read-all',
+      tool: 'mark_all_notifications_read',
+    }),
+    post('notifications.snooze', '/api/notifications/{notification}/snooze', 'お知らせをスヌーズまたは解除する', {
+      params: { notification: id('お知らせ') },
+      body: {
+        preset: str('スヌーズのプリセット', { enum: ['1h', '3h', 'tomorrow', 'clear'] }),
+        snoozed_until: str('再表示する日時（UTC の ISO 8601 または YYYY-MM-DD HH:MM:SS。null で解除）'),
+        tz: int('ブラウザーのタイムゾーンオフセット（分、getTimezoneOffset の値）'),
+      },
+      cli: 'notification snooze',
+      tool: 'snooze_notification',
+    }),
+    get('notifications.preferences', '/api/notifications/preferences', '自分の通知設定を取得する', {
+      cli: 'notification prefs',
+      tool: 'get_notification_preferences',
+    }),
+    patch('notifications.updatePreferences', '/api/notifications/preferences', '自分の通知モードを変更する', {
+      body: {
+        mode: reqStr('通知モード', { enum: ['all', 'mentions_only'] }),
+      },
+      cli: 'notification mode',
+      tool: 'update_notification_preferences',
+    }),
+  ]),
+
+  section('project', 'プロジェクト', 'プロジェクトと、その種別・状態・カテゴリー・マイルストーン・メンバー・Webhook。', [
+    get('projects.list', '/api/projects', '参加しているプロジェクトの一覧を取得する', {
+      description: '管理者にはすべてのプロジェクトを返す。',
+      cli: 'project list',
+      tool: 'list_projects',
+      list: ls('projects', 'project_key', 'name', 'open_issues', 'total_issues'),
+    }),
+    post('projects.create', '/api/projects', 'プロジェクトを作成する', {
+      description: '種別（タスク・バグ・要望・その他）と状態（未対応・処理中・処理済み・完了）、Wiki の Home ページが自動で作られる。',
+      body: {
+        name: reqStr('プロジェクト名'),
+        project_key: reqStr('プロジェクトキー（英大文字・数字・アンダースコア、2〜20文字）', { arg: 'key' }),
+        ...projectBase,
+      },
+      cli: 'project create',
+      tool: 'create_project',
+    }),
+    pj('GET', 'projects.get', '', 'プロジェクトと、その設定一式を取得する', {
+      description:
+        '種別・状態・カテゴリー・マイルストーン・メンバー・カスタム属性・連携リポジトリ・課題テンプレートを含む。課題の登録や更新に使う ID はここで確認できる。',
+      cli: 'project view',
+      tool: 'get_project',
+    }),
+    pj('PATCH', 'projects.update', '', 'プロジェクトの設定を更新する', {
+      body: { name: str('プロジェクト名'), ...projectBase, archived: bool('アーカイブする') },
+      cli: 'project edit',
+      tool: 'update_project',
+    }),
+    pj('DELETE', 'projects.delete', '', 'プロジェクトを、課題や Wiki ごと削除する', { cli: 'project delete' }),
+    pj('GET', 'projects.home', '/home', 'プロジェクトホーム（状態別の件数、マイルストーンの進捗、バーンダウン、最近の更新）を取得する', {
+      query: { activityFilter: str('最近の更新の絞り込み。省略時は all', { arg: 'activity_filter', enum: ACTIVITY_FILTERS }) },
+      cli: 'project home',
+      tool: 'get_project_home',
+    }),
+    pj('POST', 'projects.pin', '/pin', 'プロジェクトのピン留めを切り替える'),
+    pj('POST', 'members.add', '/members', 'プロジェクトにメンバーを追加する、または権限を変更する', {
+      body: { user_id: reqInt('ユーザー', { arg: 'user', lookup: 'user' }), role: str('権限。省略時は member', { enum: ROLES }) },
+      cli: 'member add',
+      tool: 'add_project_member',
+    }),
+    pj('DELETE', 'members.remove', '/members/{user}', 'プロジェクトからメンバーを外す', {
+      params: { project, user: id('ユーザー', 'user') },
+      cli: 'member remove',
+    }),
+    pj('POST', 'categories.create', '/categories', 'カテゴリーを追加する', {
+      body: { name: reqStr('カテゴリー名') },
+      cli: 'category add',
+      tool: 'add_category',
+    }),
+    pj('DELETE', 'categories.delete', '/categories/{category}', 'カテゴリーを削除する', {
+      params: { project, category: id('カテゴリー', 'category') },
+      cli: 'category remove',
+    }),
+    pj('POST', 'milestones.create', '/milestones', 'マイルストーンを追加する', {
+      body: {
+        name: reqStr('マイルストーン名'),
+        description: str('説明'),
+        start_date: str('開始日（YYYY-MM-DD）'),
+        release_due_date: str('リリース予定日（YYYY-MM-DD）'),
+      },
+      cli: 'milestone add',
+      tool: 'add_milestone',
+    }),
+    pj('DELETE', 'milestones.delete', '/milestones/{milestone}', 'マイルストーンを削除する', {
+      params: { project, milestone: id('マイルストーン', 'milestone') },
+      cli: 'milestone remove',
+    }),
+    pj('POST', 'statuses.create', '/statuses', '状態を追加する', {
+      body: { name: reqStr('状態名'), color: str('色（#RRGGBB）'), is_closed: bool('完了として扱う') },
+      cli: 'status add',
+    }),
+    pj('DELETE', 'statuses.delete', '/statuses/{status}', '状態を削除する', {
+      params: { project, status: id('状態', 'status') },
+      cli: 'status remove',
+    }),
+    pj('POST', 'issueTypes.create', '/issue-types', '種別を追加する', {
+      body: { name: reqStr('種別名'), color: str('色（#RRGGBB）') },
+      cli: 'issue-type add',
+    }),
+    pj('DELETE', 'issueTypes.delete', '/issue-types/{issue_type}', '種別を削除する', {
+      params: { project, issue_type: id('種別', 'issueType') },
+      cli: 'issue-type remove',
+    }),
+    pj('POST', 'customFields.create', '/custom-fields', 'カスタム属性を追加する', {
+      body: {
+        name: reqStr('属性名'),
+        field_type: str('入力形式。省略時は text', { enum: ['text', 'textarea', 'number', 'date', 'select'] }),
+        options: list('select の選択肢'),
+        required: bool('必須にする'),
+      },
+    }),
+    pj('DELETE', 'customFields.delete', '/custom-fields/{field}', 'カスタム属性を削除する', {
+      params: { project, field: id('カスタム属性') },
+    }),
+    pj('GET', 'templates.list', '/templates', '課題テンプレートの一覧を取得する', {
+      list: ls('templates', 'id', 'name', 'issue_type_name', 'summary_template'),
+    }),
+    pj('POST', 'templates.create', '/templates', '課題テンプレートを追加する', {
+      body: {
+        name: reqStr('テンプレート名'),
+        issue_type_id: issueFields.issue_type_id,
+        summary_template: str('件名のひな形'),
+        description_template: str('詳細のひな形'),
+        default_priority_id: lk('integer', '優先度', 'priority', 'priority'),
+        default_assignee_id: lk('integer', '担当者', 'user', 'assignee'),
+      },
+    }),
+    pj('DELETE', 'templates.delete', '/templates/{template}', '課題テンプレートを削除する', {
+      params: { project, template: id('課題テンプレート') },
+    }),
+    pj('GET', 'recurringIssues.list', '/recurring-issues', '繰り返しタスクの一覧を取得する', {
+      list: ls('rules', 'id', 'name', 'frequency', 'active', 'next_run_at', 'last_issue_key'),
+    }),
+    pj('POST', 'recurringIssues.create', '/recurring-issues', '繰り返しタスクを追加する', {
+      description: 'Cloudflare Cron Triggers により指定スケジュールで課題を自動起票するルールを追加する。',
+      body: {
+        name: reqStr('ルール名'),
+        summary_template: reqStr('件名テンプレート（{{date}} / {{year}} / {{month}} / {{day}} / {{weekday}} が使える）'),
+        frequency: reqStr('繰り返し頻度', { enum: RECURRING_FREQUENCIES }),
+        ...recurringFields,
+      },
+    }),
+    patch('recurringIssues.update', REC_ITEM, '繰り返しタスクを更新する', {
+      params: P_REC,
+      body: {
+        name: str('ルール名'),
+        summary_template: str('件名テンプレート'),
+        frequency: str('繰り返し頻度', { enum: RECURRING_FREQUENCIES }),
+        ...recurringFields,
+      },
+    }),
+    del('recurringIssues.delete', REC_ITEM, '繰り返しタスクを削除する', { params: P_REC }),
+    post('recurringIssues.run', `${REC_ITEM}/run`, '繰り返しタスクを今すぐ実行して課題を起票する', {
+      description: 'スケジュール（next_run_at）を変更せずに、その場でテスト起票を行う。',
+      params: P_REC,
+    }),
+    pj('GET', 'webhooks.list', '/webhooks', '送信 Webhook の一覧を取得する', {
+      cli: 'webhook list',
+      list: ls('webhooks', 'id', 'name', 'url', 'payload_format', 'active', 'last_status'),
+    }),
+    pj('POST', 'webhooks.create', '/webhooks', '送信 Webhook を追加する', {
+      description:
+        '課題や Wiki の更新を、指定した URL へ POST する。secret を設定すると X-Tasklog-Signature-256 に HMAC-SHA256 の署名が付く。',
+      body: {
+        name: reqStr('Webhook 名'),
+        url: reqStr('送信先 URL'),
+        secret: str('署名に使うシークレット'),
+        payload_format: str('ペイロードの形式。省略時は json', { enum: WEBHOOK_FORMATS }),
+        events: list(WEBHOOK_EVENTS),
+        active: bool('有効にする。省略時は有効'),
+      },
+      cli: 'webhook add',
+    }),
+    patch('webhooks.update', WH_ITEM, '送信 Webhook を更新する', {
+      params: P_WH,
+      body: {
+        name: str('Webhook 名'),
+        url: str('送信先 URL'),
+        secret: str('署名に使うシークレット'),
+        payload_format: str('ペイロードの形式', { enum: WEBHOOK_FORMATS }),
+        events: list(WEBHOOK_EVENTS),
+        active: bool('有効にする'),
+      },
+      cli: 'webhook edit',
+    }),
+    del('webhooks.delete', WH_ITEM, '送信 Webhook を削除する', { params: P_WH, cli: 'webhook remove' }),
+    post('webhooks.test', `${WH_ITEM}/test`, '送信 Webhook にテスト通知を送る', { params: P_WH, cli: 'webhook test' }),
+    get('webhooks.deliveries', `${WH_ITEM}/deliveries`, '送信 Webhook の配信履歴（最新20件）を取得する', {
+      params: P_WH,
+      list: ls('deliveries', 'id', 'event', 'status_code', 'ok', 'duration_ms', 'created_at'),
+    }),
+  ]),
+
+  section('issue', '課題', '課題、コメント、関連課題、ウォッチ、一括操作。', [
+    pj('GET', 'issues.list', '/issues', '課題を検索する', {
+      query: {
+        keyword: str('キー・件名・詳細に含まれる文字列'),
+        statusId: lk('string', '状態。カンマ区切りで複数指定可。not_closed で完了以外', 'status', 'status', { keep: ['not_closed'] }),
+        issueTypeId: lk('string', '種別。カンマ区切りで複数指定可', 'issueType', 'issue_type'),
+        categoryId: lk('string', 'カテゴリー。カンマ区切りで複数指定可。none でカテゴリー未設定', 'category', 'category', {
+          keep: ['none'],
+        }),
+        milestoneId: lk('string', 'マイルストーン。カンマ区切りで複数指定可', 'milestone', 'milestone'),
+        assigneeId: lk('string', '担当者。カンマ区切りで複数指定可。unassigned で担当者なし', 'user', 'assignee', { keep: ['unassigned'] }),
+        reviewerId: lk('string', '確認者。カンマ区切りで複数指定可', 'user', 'reviewer'),
+        ballHolderId: lk('string', 'ボール持ち。カンマ区切りで複数指定可。unassigned で未設定', 'user', 'ball_holder', {
+          keep: ['unassigned'],
+        }),
+        priorityId: lk('string', '優先度。カンマ区切りで複数指定可', 'priority', 'priority'),
+        creatorId: lk('string', '登録者', 'user', 'creator'),
+        parentChild: str('親子課題の絞り込み', { arg: 'parent_child', enum: ['parent_only', 'not_child', 'child_only'] }),
+        dueDateFrom: str('期限日がこの日以降（YYYY-MM-DD）', { arg: 'due_from' }),
+        dueDateTo: str('期限日がこの日以前（YYYY-MM-DD）', { arg: 'due_to' }),
+        sort: str('並び順の項目。省略時は key', {
+          enum: ['key', 'summary', 'status', 'priority', 'assignee', 'created', 'updated', 'start_date', 'due_date', 'issue_type'],
+        }),
+        order: str('並び順の向き。省略時は desc', { enum: ['asc', 'desc'] }),
+        limit: int('取得件数（1〜500）。省略時は 100'),
+        offset: int('読み飛ばす件数'),
+        format: str('csv を指定すると CSV で返す', { enum: ['csv'], apiOnly: true }),
+      },
+      cli: 'issue list',
+      tool: 'list_issues',
+      list: ls('issues', 'issue_key', 'issue_type_name', 'status_name', 'priority_id', 'assignee_name', 'due_date', 'summary'),
+    }),
+    pj('POST', 'issues.create', '/issues', '課題を登録する', {
+      description: '種別と状態を省略すると、プロジェクトの先頭の種別と状態（未対応）になる。',
+      body: { summary: reqStr('件名'), ...issueFields },
+      cli: 'issue create',
+      tool: 'create_issue',
+    }),
+    pj('POST', 'issues.batch', '/issues/batch', '複数の課題をまとめて登録する（最大100件）', {
+      body: {
+        issues: f(
+          'object[]',
+          '登録する課題の配列。各要素は summary（必須）、description、issue_type_id、status_id、priority_id、assignee_id、milestone_id、category_id、start_date、due_date を持つ',
+          { required: true }
+        ),
+      },
+      tool: 'create_issues',
+    }),
+    pj('POST', 'issues.bulk', '/issues/bulk', '複数の課題をまとめて更新または削除する', {
+      body: {
+        issueIds: f('integer[]', '対象の課題ID', { required: true }),
+        action: str('delete を指定すると削除する', { enum: ['delete'] }),
+        status_id: int('状態ID'),
+        assignee_id: int('担当者のユーザーID'),
+        priority_id: int('優先度（2: 高、3: 中、4: 低）'),
+        milestone_id: int('マイルストーンID'),
+        category_id: int('カテゴリーID'),
+        issue_type_id: int('種別ID'),
+      },
+      destructive: true,
+    }),
+    get('issues.get', ISS, '課題の詳細を取得する', {
+      description: 'コメント、子課題、親課題、添付ファイル、ウォッチしているユーザー、関連課題、紐づく GitHub のコミットと PR を含む。',
+      params: IS,
+      cli: 'issue view',
+      tool: 'get_issue',
+    }),
+    patch('issues.update', ISS, '課題を更新する', {
+      description: '変更した項目は変更履歴としてコメントに記録される。comment を付けると更新と同時にコメントする。',
+      params: IS,
+      body: {
+        summary: str('件名'),
+        ...issueFields,
+        resolution_id: resolution,
+        comment: str('更新と同時に書き込むコメント（Markdown）'),
+        is_internal: bool('社内メモとして記録する（ゲストユーザーと外部共有から非表示）'),
+        expected_updated_at: str('楽観的ロック用の最終更新日時。一致しない場合は 409 Conflict を返す', { apiOnly: true }),
+      },
+      cli: 'issue edit',
+      tool: 'update_issue',
+    }),
+    patch('issues.ball', `${ISS}/ball`, '課題のボール持ちを変更する', {
+      description: 'ボール持ちをワンクリックで切り替え、変更履歴とアクティビティを記録し、新しいボール持ちに通知する。',
+      params: IS,
+      body: {
+        ball_holder_id: lk('integer', 'ボール持ちにするユーザー（null で未設定）', 'user', 'ball_holder'),
+      },
+      cli: 'issue ball',
+      tool: 'set_issue_ball_holder',
+    }),
+    del('issues.delete', ISS, '課題を削除する', { params: IS, cli: 'issue delete', tool: 'delete_issue' }),
+    post('comments.create', `${ISS}/comments`, '課題にコメントする', {
+      description: 'コメントと同時に状態や担当者などを変更できる。',
+      params: IS,
+      body: {
+        content: str('コメント本文（Markdown）。@ユーザーID でメンション', { arg: 'body' }),
+        is_internal: bool('社内メモとして投稿する（ゲストユーザーと外部共有から非表示）'),
+        status_id: issueFields.status_id,
+        assignee_id: issueFields.assignee_id,
+        assignee_ids: issueFields.assignee_ids,
+        reviewer_ids: issueFields.reviewer_ids,
+        ball_holder_id: issueFields.ball_holder_id,
+        resolution_id: resolution,
+        milestone_id: issueFields.milestone_id,
+        due_date: issueFields.due_date,
+        actual_hours: issueFields.actual_hours,
+        notify_user_ids: issueFields.notify_user_ids,
+      },
+      cli: 'issue comment',
+      tool: 'add_comment',
+    }),
+    patch('comments.update', `${ISS}/comments/{comment}`, 'コメントを編集する', {
+      params: P_COMMENT,
+      body: { content: reqStr('コメント本文（Markdown）', { arg: 'body' }) },
+      tool: 'update_comment',
+    }),
+    del('comments.delete', `${ISS}/comments/{comment}`, 'コメントを削除する', { params: P_COMMENT }),
+    post('relations.create', `${ISS}/relations`, '関連課題を追加する', {
+      params: IS,
+      body: {
+        related_issue_key: reqStr('関連づける課題のキー（例: TASK-3）', { arg: 'related_issue' }),
+        relation_type: str('関連の種類。省略時は relates'),
+      },
+      cli: 'issue relate',
+      tool: 'link_issues',
+    }),
+    del('relations.delete', `${ISS}/relations/{relation}`, '関連課題を外す', {
+      params: { issue, relation: id('関連（課題詳細の relations[].relation_id）') },
+    }),
+    post('issues.watch', `${ISS}/watch`, '課題のウォッチを切り替える', {
+      params: IS,
+      cli: 'issue watch',
+      tool: 'toggle_issue_watch',
+    }),
+    get('issues.share.get', `${ISS}/share`, '課題の外部共有リンク設定を取得する', {
+      description: 'ゲスト以外のプロジェクトメンバーのみ利用可能。発行済みの生トークンは返さない。',
+      params: IS,
+    }),
+    post('issues.share.upsert', `${ISS}/share`, '課題の外部共有リンクを作成・再発行・設定更新する', {
+      description: '新規作成または再発行時のみ生トークンと share_path を一度だけ返す。',
+      params: IS,
+      body: {
+        regenerate: bool('共有トークンを再発行する（古いURLは無効化）'),
+        enabled: bool('共有リンクを有効にする'),
+        allow_comments: bool('クライアントからのコメント投稿を許可する'),
+        allow_approval: bool('クライアントからの承認・修正依頼を許可する'),
+        reset_approval: bool('承認ステータスを確認待ちに戻す'),
+      },
+      secret: ['token', 'share_path'],
+    }),
+    del('issues.share.delete', `${ISS}/share`, '課題の外部共有リンクを無効化・削除する', {
+      params: IS,
+    }),
+    get('share.get', '/api/share/{token}', '外部共有トークンで課題と公開コメントを取得する', {
+      description: 'ログイン不要。社内メモ・メールアドレス・非公開プロジェクト情報は含めない。',
+      access: 'token',
+      params: { token: reqStr('外部共有リンクのトークン') },
+    }),
+    post('share.comments.create', '/api/share/{token}/comments', '外部共有ポータルから公開コメントを投稿する', {
+      access: 'token',
+      params: { token: reqStr('外部共有リンクのトークン') },
+      body: {
+        author_name: reqStr('クライアントの表示名（最大80文字）'),
+        content: reqStr('コメント本文（最大10000文字）'),
+      },
+    }),
+    post('share.approve', '/api/share/{token}/approve', '外部共有ポータルから承認または修正依頼を送信する', {
+      access: 'token',
+      params: { token: reqStr('外部共有リンクのトークン') },
+      body: {
+        status: reqStr('レビュー結果', { enum: ['approved', 'changes_requested'] as const }),
+        author_name: reqStr('クライアントの表示名（最大80文字）'),
+        note: str('レビューコメント（任意）'),
+      },
+    }),
+    get('issues.muteStatus', `${ISS}/mute`, '課題の通知ミュート状態を取得する', {
+      params: IS,
+    }),
+    post('issues.mute', `${ISS}/mute`, '課題の通知をミュートする', {
+      params: IS,
+      cli: 'issue mute',
+      tool: 'mute_issue',
+    }),
+    del('issues.unmute', `${ISS}/mute`, '課題の通知ミュートを解除する', {
+      params: IS,
+      cli: 'issue unmute',
+      tool: 'unmute_issue',
+    }),
+  ]),
+
+  section('wiki', 'Wiki', 'Wiki ページと更新履歴。', [
+    pj('GET', 'wikis.list', '/wikis', 'Wiki ページの一覧とタグを取得する', {
+      query: { q: str('ページ名・本文に含まれる文字列', { arg: 'keyword' }), tag: str('タグ') },
+      cli: 'wiki list',
+      tool: 'list_wikis',
+      list: ls('wikis', 'id', 'name', 'tags', 'version', 'updated_by_name', 'updated_at'),
+    }),
+    pj('POST', 'wikis.create', '/wikis', 'Wiki ページを作成する', {
+      body: {
+        name: reqStr('ページ名'),
+        content: str('本文（Markdown）'),
+        tags: wikiTags,
+        is_internal: bool('社内限定にする（ゲストユーザーから非表示）'),
+      },
+      cli: 'wiki create',
+      tool: 'create_wiki',
+    }),
+    get('wikis.get', WIKI_ITEM, 'Wiki ページを、更新履歴と添付ファイルつきで取得する', {
+      params: P_WIKI,
+      cli: 'wiki view',
+      tool: 'get_wiki',
+    }),
+    patch('wikis.update', WIKI_ITEM, 'Wiki ページを更新する', {
+      description: '更新のたびにバージョンが上がり、履歴に残る。',
+      params: P_WIKI,
+      body: {
+        name: str('ページ名'),
+        content: str('本文（Markdown）'),
+        tags: wikiTags,
+        is_internal: bool('社内限定にする（ゲストユーザーから非表示）'),
+        expected_version: int('楽観的ロック用のバージョン番号。一致しない場合は 409 Conflict を返す', { apiOnly: true }),
+        expected_updated_at: str('楽観的ロック用の最終更新日時。一致しない場合は 409 Conflict を返す', { apiOnly: true }),
+      },
+      cli: 'wiki edit',
+      tool: 'update_wiki',
+    }),
+    del('wikis.delete', WIKI_ITEM, 'Wiki ページを削除する', { params: P_WIKI, cli: 'wiki delete', tool: 'delete_wiki' }),
+  ]),
+
+  section('document', 'ドキュメント', '階層ツリー型のドキュメント。', [
+    pj('GET', 'documents.list', '/documents', 'ドキュメントの一覧を取得する', {
+      description: 'parent_id をたどると階層ツリーになる。',
+      cli: 'document list',
+      tool: 'list_documents',
+      list: ls('documents', 'id', 'parent_id', 'title', 'updated_by_name', 'updated_at'),
+    }),
+    pj('POST', 'documents.create', '/documents', 'ドキュメントを作成する', {
+      body: { title: str('タイトル。省略時は「無題のドキュメント」'), ...docBase },
+      cli: 'document create',
+      tool: 'create_document',
+    }),
+    get('documents.get', DOC_ITEM, 'ドキュメントを取得する', { params: P_DOC, cli: 'document view', tool: 'get_document' }),
+    patch('documents.update', DOC_ITEM, 'ドキュメントを更新する', {
+      params: P_DOC,
+      body: {
+        title: str('タイトル'),
+        ...docBase,
+        expected_updated_at: str('楽観的ロック用の最終更新日時。一致しない場合は 409 Conflict を返す', { apiOnly: true }),
+      },
+      cli: 'document edit',
+      tool: 'update_document',
+    }),
+    del('documents.delete', DOC_ITEM, 'ドキュメントを、配下のドキュメントごと削除する', {
+      params: P_DOC,
+      cli: 'document delete',
+      tool: 'delete_document',
+    }),
+  ]),
+
+  section('file', 'ファイル', '共有ファイルと添付ファイル。', [
+    pj('GET', 'files.list', '/files', '共有ファイルの一覧を取得する', {
+      description: 'q または uploaderId を指定するとフォルダをまたいで検索する。',
+      query: {
+        folder: str('フォルダのパス。省略時は /'),
+        q: str('ファイル名に含まれる文字列', { arg: 'keyword' }),
+        uploaderId: lk('string', 'アップロードしたユーザー', 'user', 'uploader'),
+      },
+      cli: 'file list',
+      tool: 'list_files',
+      list: ls('items', 'id', 'is_folder', 'folder_path', 'filename', 'size_bytes', 'uploader_name', 'created_at'),
+    }),
+    pj('POST', 'files.createFolder', '/files/folder', '共有ファイルのフォルダを作成する', {
+      body: { name: reqStr('フォルダ名'), folder: str('作成先のフォルダのパス。省略時は /') },
+      cli: 'file mkdir',
+    }),
+    pj('POST', 'files.upload', '/files/upload', 'ファイルをアップロードする（最大25MB）', {
+      description:
+        'issue_id または wiki_id を付けると、その課題や Wiki の添付ファイルになる。どちらも付けなければ共有ファイルになる。JSON のほか multipart/form-data（file、folder、issue_id、wiki_id）でも送れる。',
+      body: {
+        filename: reqStr('ファイル名'),
+        content_base64: reqStr('Base64 でエンコードしたファイルの内容'),
+        content_type: str('メディアタイプ。省略時は application/octet-stream'),
+        folder: str('共有ファイルの保存先フォルダ。省略時は /'),
+        issue_id: int('添付先の課題ID'),
+        wiki_id: int('添付先の Wiki ページID'),
+      },
+    }),
+    patch('attachments.update', ATT, 'ファイルの名前を変更する、または別のフォルダへ移動する', {
+      params: AT,
+      body: { filename: str('新しいファイル名'), folder_path: str('移動先のフォルダのパス', { arg: 'folder' }) },
+      cli: 'file move',
+    }),
+    del('attachments.delete', ATT, 'ファイルを削除する', { params: AT, cli: 'file delete' }),
+    get('attachments.download', `${ATT}/download`, 'ファイルをダウンロードする', {
+      params: AT,
+      produces: 'application/octet-stream',
+    }),
+    pj('GET', 'files.shares.list', '/files/shares', 'ファイルの共有リンクの一覧を取得する', {
+      description: 'ゲスト以外のプロジェクトメンバーが利用できる。URL はハッシュしか保存しないため返さない。',
+      cli: 'file shares',
+      list: ls('links', 'id', 'has_password', 'file_count', 'filenames', 'created_by_name', 'created_at'),
+    }),
+    pj('POST', 'files.shares.create', '/files/shares', 'ファイルの共有リンクを発行する', {
+      description:
+        'リンクを知っている人がログインせずに開ける URL を発行する。URL（token、share_path、share_url）は発行時にだけ返す。ゲスト以外のプロジェクトメンバーが利用できる。',
+      body: {
+        attachment_ids: f('integer[]', '共有する共有ファイルの ID（1〜50件。フォルダは指定できない）', { required: true, arg: 'files' }),
+        password: str('閲覧用のパスワード（8〜128文字）。省略時はリンクを知っている全員が開ける'),
+      },
+      cli: 'file share',
+    }),
+    del('files.shares.delete', `${PJ}/files/shares/{share}`, 'ファイルの共有リンクを削除する', {
+      params: { project, share: id('ファイルの共有リンク') },
+      cli: 'file unshare',
+    }),
+    get('fileShare.get', '/api/share/files/{token}', 'ファイルの共有リンクで共有中のファイルの一覧を取得する', {
+      description:
+        'ログイン不要。パスワード付きのリンクは解錠するまで { "locked": true } だけを返す。存在しない・削除されたリンクは 404 SHARE_NOT_FOUND。',
+      access: 'token',
+      params: FSHARE_TOKEN,
+    }),
+    post('fileShare.unlock', '/api/share/files/{token}/unlock', 'パスワード付きのファイル共有リンクを解錠する', {
+      description: '正しいパスワードなら、そのリンクだけに使える HttpOnly Cookie（12時間）を返す。誤りが続くと 429 になる。',
+      access: 'token',
+      params: FSHARE_TOKEN,
+      body: { password: reqStr('共有リンクのパスワード') },
+    }),
+    get('fileShare.download', '/api/share/files/{token}/items/{attachment}', 'ファイルの共有リンクからファイルを取得する', {
+      description: 'Range ヘッダーには 206 で応える。download=1 で保存用（Content-Disposition: attachment）に返す。',
+      access: 'token',
+      params: { ...FSHARE_TOKEN, attachment: id('ファイル') },
+      query: { download: str('1 で保存用に返す') },
+      produces: 'application/octet-stream',
+    }),
+  ]),
+
+  section('git', 'GitHub 連携', 'プロジェクトに連携した GitHub リポジトリと、その PR・コミット・ブランチ・ファイル。', [
+    pj('GET', 'repos.list', '/git/repos', 'プロジェクトに連携している GitHub リポジトリの一覧を取得する', {
+      cli: 'repo list',
+      tool: 'list_repositories',
+      list: ls('repos', 'id', 'owner', 'repo', 'default_branch', 'auto_close_issues', 'has_token', 'has_webhook_secret'),
+    }),
+    pj('POST', 'repos.create', '/git/repos', 'プロジェクトに GitHub リポジトリを連携する', {
+      description: '1つのプロジェクトに複数のリポジトリを、また同じリポジトリを複数のプロジェクトに連携できる。',
+      body: {
+        full_name: str('owner/repo 形式、または GitHub の URL', { arg: 'repository', positional: true }),
+        owner: str('リポジトリのオーナー（full_name の代わりに owner と repo で指定する場合）', { apiOnly: true }),
+        repo: str('リポジトリ名（full_name の代わりに owner と repo で指定する場合）', { apiOnly: true }),
+        ...repoSettings,
+      },
+      cli: 'repo add',
+      tool: 'add_repository',
+    }),
+    patch('repos.update', GIT_ITEM, '連携リポジトリの設定を更新する', {
+      description: 'access_token と webhook_secret は、空文字列を送ると消去される。',
+      params: RP,
+      body: repoSettings,
+      cli: 'repo edit',
+      tool: 'update_repository',
+    }),
+    del('repos.delete', GIT_ITEM, 'GitHub リポジトリの連携を解除する', { params: RP, cli: 'repo remove', tool: 'remove_repository' }),
+    get('repos.pulls', `${GIT_ITEM}/pulls`, '連携リポジトリのプルリクエストを取得する', {
+      description: 'GitHub に接続できないときは、Webhook で受信済みのイベントを返す（source が local_cache になる）。',
+      params: RP,
+      query: { state: str('状態。省略時は open', { enum: ['open', 'closed', 'all'] }) },
+      cli: 'repo pulls',
+      tool: 'list_pull_requests',
+      list: ls('items', 'number', 'state', 'title', 'user', 'head', 'base', 'linked_issue_keys', 'updated_at', 'url'),
+    }),
+    get('repos.commits', `${GIT_ITEM}/commits`, '連携リポジトリのコミット履歴を取得する', {
+      params: RP,
+      query: { sha: str('ブランチ名またはコミット SHA。省略時はデフォルトブランチ', { arg: 'ref' }) },
+      cli: 'repo commits',
+      tool: 'list_commits',
+      list: ls('items', 'sha', 'author', 'date', 'linked_issue_keys', 'message', 'url'),
+    }),
+    get('repos.branches', `${GIT_ITEM}/branches`, '連携リポジトリのブランチを取得する', {
+      params: RP,
+      cli: 'repo branches',
+      tool: 'list_branches',
+      list: ls('items', 'name', 'commit.sha'),
+    }),
+    get('repos.tags', `${GIT_ITEM}/tags`, '連携リポジトリのタグを取得する', {
+      params: RP,
+      cli: 'repo tags',
+      tool: 'list_tags',
+      list: ls('items', 'name', 'commit.sha'),
+    }),
+    get('repos.contents', `${GIT_ITEM}/contents`, '連携リポジトリのファイル一覧、またはファイルの内容を取得する', {
+      description: 'ディレクトリを指すと items は配列、ファイルを指すと items は content（Base64）を持つオブジェクトになる。',
+      params: RP,
+      query: { path: str('リポジトリ内のパス。省略時はルート'), ref: str('ブランチ名・タグ名・コミット SHA。省略時はデフォルトブランチ') },
+      cli: 'repo contents',
+      tool: 'get_repository_contents',
+    }),
+    pj('GET', 'repos.events', '/git/events', 'GitHub Webhook で受信したプッシュと PR のイベント（最新60件）を取得する', {
+      cli: 'repo events',
+      tool: 'list_git_events',
+      list: ls('events', 'event_type', 'repo', 'ref_number', 'state', 'author', 'linked_issue_keys', 'title', 'created_at'),
+    }),
+    post('repos.webhook', '/api/webhooks/github', 'GitHub Webhook の受信口', {
+      description:
+        'GitHub リポジトリの Webhook の Payload URL に設定する。X-Hub-Signature-256 を検証し、コミットメッセージや PR に含まれる課題キーへコメントを残す。fixes TASK-12 のように書くと課題を完了にする。',
+      access: 'token',
+    }),
+  ]),
+
+  section('ai', 'AI アシスタント', 'チャット、課題の要約、文章レビュー。', [
+    post('ai.chat', '/api/ai/chat', 'AI アシスタントに質問する', {
+      body: { message: reqStr('質問'), projectKey: str('文脈にするプロジェクトのキー') },
+    }),
+    post('ai.summarizeIssue', '/api/ai/summarize-issue', '課題とそのコメントを AI で要約する', {
+      body: { issueKey: reqStr('課題キー') },
+    }),
+    post('ai.review', '/api/ai/review', '文章を AI でレビューする', {
+      body: { text: reqStr('レビューする文章'), target: str('文章の種類（例: 課題の詳細）') },
+    }),
+    get('ai.prompts.list', '/api/ai/prompts', '保存済みのプロンプトを取得する'),
+    post('ai.prompts.create', '/api/ai/prompts', 'プロンプトを保存する', {
+      body: { title: reqStr('タイトル'), prompt: reqStr('プロンプト本文') },
+    }),
+    del('ai.prompts.delete', '/api/ai/prompts/{prompt}', '保存済みのプロンプトを削除する', { params: { prompt: id('プロンプト') } }),
+  ]),
+
+  section('org', '組織管理', '組織設定、監査ログ、SCIM。管理者向け。', [
+    get('org.get', '/api/org', '組織設定を取得する', {
+      description: 'API キーやシークレットは返さず、設定済みかどうか（has_...）だけを返す。',
+    }),
+    patch('org.update', '/api/org', '組織設定を更新する', {
+      description:
+        '組織名、IP アドレス制限（ip_restriction_enabled、allowed_ips）、SSO（sso_...）、SCIM（scim_enabled）、メール（email_...）、AI（ai_...）の各項目を、送った分だけ更新する。',
+      access: 'admin',
+      body: {
+        org_name: str('組織名'),
+        ip_restriction_enabled: bool('IP アドレス制限を有効にする'),
+        allowed_ips: list('許可する IP アドレスまたは CIDR'),
+        sso_enabled: bool('SSO を有効にする'),
+        ai_enabled: bool('AI アシスタントを有効にする'),
+      },
+    }),
+    get('org.auditLogs', '/api/org/audit-logs', '監査ログ（最新200件）を取得する', {
+      access: 'admin',
+      query: {
+        category: str('カテゴリー（auth / org / user / project / issue / security / ai）'),
+        q: str('操作・対象・操作者に含まれる文字列'),
+        format: str('csv を指定すると CSV で返す', { enum: ['csv'] }),
+      },
+      list: ls('logs', 'created_at', 'actor_name', 'category', 'action', 'target', 'ip_address'),
+    }),
+    post('org.emailTest', '/api/org/email-test', 'テストメールを送信する', {
+      access: 'admin',
+      body: { to: str('宛先。省略時は自分のメールアドレス') },
+    }),
+    get('org.emailStatus', '/api/org/email-status', '現在のメール送信プロバイダー設定状態を取得する', { access: 'admin' }),
+    post('org.scimToken', '/api/org/scim-token', 'SCIM のトークンを発行する', {
+      description: 'トークンはこの応答でだけ確認できる。発行すると以前のトークンは使えなくなる。',
+      access: 'admin',
+    }),
+    patch('org.updateUser', ORG_U, 'ユーザーの権限を変更する', {
+      access: 'admin',
+      params: US,
+      body: { role: reqStr('権限', { enum: ROLES }) },
+    }),
+    del('org.deleteUser', ORG_U, 'ユーザーを削除する', { access: 'admin', params: US }),
+    post('org.inviteUser', `${ORG_U}/invite`, '招待待ちユーザーへ新しい招待リンクを発行する', { access: 'admin', params: US }),
+    del('org.resetUserMfa', `${ORG_U}/mfa`, '対象ユーザーの2段階認証を管理者権限でリセットする', { access: 'admin', params: US }),
+    get('scim.listUsers', SCIM, 'SCIM 2.0: ユーザーの一覧を取得する', { description: SCIM_DESC, access: 'token' }),
+    post('scim.createUser', SCIM, 'SCIM 2.0: ユーザーをプロビジョニングする', {
+      description: SCIM_DESC,
+      access: 'token',
+      body: { userName: reqStr('メールアドレス'), displayName: str('表示名') },
+    }),
+    get('scim.getUser', SCIM_U, 'SCIM 2.0: 1件のユーザーを取得する', { access: 'token', params: US }),
+    put('scim.replaceUser', SCIM_U, 'SCIM 2.0: ユーザー属性を置き換える', { access: 'token', params: US }),
+    patch('scim.patchUser', SCIM_U, 'SCIM 2.0: ユーザーの有効・無効などを部分更新する', { access: 'token', params: US }),
+    del('scim.deleteUser', SCIM_U, 'SCIM 2.0: ユーザーを削除する', { access: 'token', params: US }),
+  ]),
+
+  section('migration', 'データ移行', 'プロジェクトの JSON 入出力と CSV からの課題取り込み。', [
+    post('migration.jsonImport', '/api/migration/json/import', 'エクスポートした JSON からプロジェクトを取り込む', {
+      description:
+        'リクエストボディには、GET /api/projects/{project}/export/json の出力（tasklog-export-v1）、または複数プロジェクトを束ねた tasklog-space-export-v1 の JSON をそのまま送る。プロジェクトキーが重複するときは _2 のように連番が付く。',
+      body: {
+        format: str('バンドル形式（tasklog-export-v1 または tasklog-space-export-v1）'),
+        project: obj('単体インポート時のプロジェクト定義'),
+        projects: f('object[]', '複数プロジェクト一括インポート時のバンドル配列'),
+        users: f('object[]', 'エクスポート元ユーザーの一覧'),
+        user_links: obj('エクスポート元ユーザー ref から Tasklog ユーザー ID（または null）への対応表'),
+        issueTypes: f('object[]', '種別の一覧'),
+        statuses: f('object[]', '状態の一覧'),
+        categories: f('object[]', 'カテゴリーの一覧'),
+        milestones: f('object[]', 'マイルストーンの一覧'),
+        customFields: f('object[]', 'カスタム属性の一覧'),
+        issues: f('object[]', '課題とコメントの一覧'),
+        wikis: f('object[]', 'Wiki ページの一覧'),
+      },
+    }),
+    pj('GET', 'migration.exportJson', '/export/json', 'プロジェクトを JSON（tasklog-export-v1）でエクスポートする', {
+      description: '種別・状態・カテゴリー・マイルストーン・課題・コメント・Wiki を含む。',
+      cli: 'project export',
+    }),
+    pj('POST', 'migration.importCsv', '/import/csv', 'CSV から課題を追加する', {
+      description: '「件名」列が必須。詳細・種別・状態・優先度・開始日・期限日の列があれば取り込む。',
+      body: { csv: reqStr('CSV のテキスト') },
+    }),
+  ]),
+];
+
+export const GROUPS: readonly Group[] = SECTIONS.map(({ group }) => group);
+export const OPERATIONS: readonly Operation[] = SECTIONS.flatMap(({ ops }) => ops);

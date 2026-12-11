@@ -1,0 +1,173 @@
+import { defineHandler } from 'void';
+import { apiContext } from '#server/context.ts';
+import { recordActivity } from '#server/db.ts';
+import { json, error, parseBody, nowSql, safeJsonParse } from '#server/http.ts';
+import { claimInlineAttachments } from '#server/files.ts';
+import { buildFtsQuery, containsLikePattern, ensureSearchIndexBackfilled, upsertSearchIndex } from '#server/jp-search.ts';
+import { featureDisabled, isGuestRole, parseBoolFlag, requireProject, wikiNameProblem } from '#server/projects.ts';
+import { dispatchProjectWebhooks } from '#server/webhooks.ts';
+import type { WikiRow } from '#server/types.ts';
+
+type WikiListItem = Pick<WikiRow, 'id' | 'project_id' | 'name' | 'tags_json' | 'version' | 'is_internal' | 'created_at' | 'updated_at'> & {
+  updated_by_name: string | null;
+  star_count: number;
+};
+
+// List wikis
+export const GET = defineHandler(async (c) => {
+  const { env, url } = apiContext(c);
+  const { denied, user, project, role } = await requireProject(c);
+  if (denied) return denied;
+  const off = featureDisabled(project, 'wiki');
+  if (off) return off;
+
+  const guest = isGuestRole(user, role);
+  const guestFilter = guest ? 'AND w.is_internal = 0' : '';
+  const q = (url.searchParams.get('q') || '').trim();
+  const tag = (url.searchParams.get('tag') || '').trim();
+
+  let sql = `SELECT w.id, w.project_id, w.name, w.tags_json, w.version, w.is_internal, w.created_at, w.updated_at,
+                      u.name as updated_by_name,
+                      COALESCE(sc.star_count, 0) as star_count
+               FROM wikis w
+               LEFT JOIN users u ON u.id = w.updated_by
+               LEFT JOIN (
+                 SELECT target_id, COUNT(*) as star_count
+                   FROM stars
+                   WHERE target_type = 'wiki' AND target_id IN (SELECT id FROM wikis WHERE project_id = ?)
+                   GROUP BY target_id
+               ) sc ON sc.target_id = w.id
+               WHERE w.project_id = ? ${guestFilter}`;
+  const params: (string | number)[] = [project.id, project.id];
+  if (q) {
+    await ensureSearchIndexBackfilled(env.DB);
+    const ftsQuery = buildFtsQuery(q);
+    if (ftsQuery !== null) {
+      sql +=
+        " AND w.id IN (SELECT m.entity_id FROM search_index_fts JOIN search_index_meta m ON m.id = search_index_fts.rowid WHERE search_index_fts MATCH ? AND m.entity_type = 'wiki' AND m.project_id = ?)";
+      params.push(ftsQuery, project.id);
+    } else {
+      const pattern = containsLikePattern(q);
+      sql += " AND (w.name LIKE ? ESCAPE '\\' OR w.content LIKE ? ESCAPE '\\')";
+      params.push(pattern, pattern);
+    }
+  }
+  if (tag) {
+    sql += ' AND w.tags_json LIKE ?';
+    params.push(`%"${tag}"%`);
+  }
+  // char(1) for `/` sorts a page's descendants before siblings such as `a-b` and `a b`.
+  sql += " ORDER BY CASE WHEN w.name = 'Home' OR w.name GLOB 'Home/*' THEN 0 ELSE 1 END, replace(w.name, '/', char(1)) ASC";
+  // Tags follow plain page-name order with Home first, not the nested order of the list.
+  const tagOrder = q || tag ? '' : " ORDER BY CASE WHEN name = 'Home' THEN 0 ELSE 1 END, name";
+
+  const [list, tagRows] = await env.DB.batch([
+    env.DB.prepare(sql).bind(...params),
+    env.DB.prepare(`SELECT tags_json FROM wikis WHERE project_id = ? ${guest ? 'AND is_internal = 0' : ''}${tagOrder}`).bind(project.id),
+  ]);
+  const allWikis = (list.results as WikiListItem[]).map((w) => ({ ...w, tags: safeJsonParse(w.tags_json, []) }));
+
+  const tagCounts: Record<string, number> = {};
+  for (const r of tagRows.results as Pick<WikiRow, 'tags_json'>[]) {
+    for (const t of safeJsonParse(r.tags_json, [])) {
+      tagCounts[t] = (tagCounts[t] || 0) + 1;
+    }
+  }
+  return json({
+    wikis: allWikis,
+    tags: Object.entries(tagCounts).map(([name, count]) => ({ name, count })),
+  });
+});
+
+// Create wiki
+export const POST = defineHandler(async (c) => {
+  const { request, env, ctx } = apiContext(c);
+  const { denied, user, project, role } = await requireProject(c);
+  if (denied) return denied;
+  const off = featureDisabled(project, 'wiki');
+  if (off) return off;
+
+  const body = await parseBody(request);
+  const isInternal = parseBoolFlag(body.is_internal);
+  const guest = isGuestRole(user, role);
+  if (isInternal && guest) {
+    return error('ゲストユーザーは社内限定Wikiを作成できません', 403, 'FORBIDDEN');
+  }
+  const name = String(body.name || '').trim();
+  if (!name) return error('Wikiページ名を入力してください', 400);
+  const problem = wikiNameProblem(name, guest);
+  if (problem) return error(problem, 400);
+
+  const exists = await env.DB.prepare('SELECT id FROM wikis WHERE project_id = ? AND name = ?')
+    .bind(project.id, name)
+    .first<Pick<WikiRow, 'id'>>();
+  if (exists) return error('同名のWikiページが既に存在します', 409);
+
+  const tags: string[] = Array.isArray(body.tags)
+    ? body.tags.map((t: unknown) => String(t).trim()).filter(Boolean)
+    : String(body.tags || '')
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+  const now = nowSql();
+  const res = await env.DB.prepare(
+    `INSERT INTO wikis (project_id, name, content, tags_json, version, is_internal, created_by, updated_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)`
+  )
+    .bind(project.id, name, String(body.content || ''), JSON.stringify(tags), isInternal ? 1 : 0, user.id, user.id, now, now)
+    .run();
+
+  const wikiId = res.meta.last_row_id;
+  await upsertSearchIndex(env.DB, {
+    entityType: 'wiki',
+    entityId: wikiId,
+    projectId: project.id,
+    entityKey: name,
+    title: name,
+    body: String(body.content || ''),
+    updatedAt: now,
+    isInternal: isInternal ? 1 : 0,
+  });
+  await claimInlineAttachments(env.DB, { projectId: project.id, userId: user.id, text: String(body.content || ''), wikiId });
+  const [, createdRes] = await env.DB.batch([
+    env.DB.prepare('INSERT INTO wiki_revisions (wiki_id, version, name, content, updated_by, created_at) VALUES (?, 1, ?, ?, ?, ?)').bind(
+      wikiId,
+      name,
+      String(body.content || ''),
+      user.id,
+      now
+    ),
+    env.DB.prepare('SELECT * FROM wikis WHERE id = ?').bind(wikiId),
+  ]);
+
+  await recordActivity(env.DB, {
+    projectId: project.id,
+    type: 5,
+    wikiId,
+    content: isInternal ? { name, is_internal: 1 } : { name },
+    userId: user.id,
+  });
+  if (!isInternal) {
+    dispatchProjectWebhooks(env, ctx, {
+      projectId: project.id,
+      event: 'wiki.created',
+      actor: user,
+      payload: { wiki_id: wikiId, wiki_name: name },
+    });
+  }
+
+  const created = createdRes.results[0] as WikiRow | undefined;
+  return json({ wiki: { ...created, tags } }, 201);
+});
+
+// Every other method needs a wiki and the path names none, so after the sign-in and project checks
+// these answer the wiki 404.
+const missingWiki = defineHandler(async (c) => {
+  const { denied } = await requireProject(c);
+  if (denied) return denied;
+  return error('Wikiページが見つかりません', 404);
+});
+
+export const PUT = missingWiki;
+export const PATCH = missingWiki;
+export const DELETE = missingWiki;

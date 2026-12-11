@@ -1,0 +1,122 @@
+import { defineHandler } from 'void';
+import { apiContext, apiNotFound, digitsParam } from '#server/context.ts';
+import { deleteAsGuest, parentProblem } from '#server/documents.ts';
+import { conflict, error, json, nextUpdatedAt, parseBody } from '#server/http.ts';
+import { pruneProjectDocumentSearchIndex, upsertSearchIndex } from '#server/jp-search.ts';
+import { projectFallback, requireProject } from '#server/projects.ts';
+import type { DocumentRow } from '#server/types.ts';
+
+// One document with its content. Sign-in and the project are checked before the document id.
+export const GET = defineHandler(async (c) => {
+  const { denied, project } = await requireProject(c, 'NOT_FOUND');
+  if (denied) return denied;
+  const id = digitsParam(c, 'id');
+  if (id === null) return apiNotFound(c);
+
+  const document = await apiContext(c)
+    .env.DB.prepare('SELECT * FROM documents WHERE id = ? AND project_id = ?')
+    .bind(Number(id), project.id)
+    .first<DocumentRow>();
+  if (!document) return error('ドキュメントが見つかりません', 404, 'NOT_FOUND');
+  return json({ document });
+});
+
+async function loadDocumentConflictSnapshot(db: D1Database, docId: number, fallback: DocumentRow) {
+  const row = await db
+    .prepare(
+      `SELECT d.*, u.name as updated_by_name
+       FROM documents d LEFT JOIN users u ON u.id = d.updated_by
+       WHERE d.id = ?`
+    )
+    .bind(docId)
+    .first<DocumentRow & { updated_by_name: string | null }>();
+  return row ?? { ...fallback, updated_by_name: null };
+}
+
+// Id 0 is not a document: PATCH and DELETE answer it with the generic API 404.
+export const PATCH = defineHandler(async (c) => {
+  const id = digitsParam(c, 'id');
+  if (id === null) return projectFallback(c);
+  const { request, env } = apiContext(c);
+  const { denied, user, project } = await requireProject(c);
+  if (denied) return denied;
+  const docId = Number(id);
+  if (!docId) return apiNotFound(c);
+
+  const body = await parseBody(request);
+  const existing = await env.DB.prepare('SELECT * FROM documents WHERE id = ? AND project_id = ?')
+    .bind(docId, project.id)
+    .first<DocumentRow>();
+  if (!existing) return error('ドキュメントが見つかりません', 404);
+  const expectedUpdatedAt =
+    typeof body.expected_updated_at === 'string' && body.expected_updated_at.length > 0 ? body.expected_updated_at : null;
+  if (expectedUpdatedAt !== null && existing.updated_at !== expectedUpdatedAt) {
+    return conflict(await loadDocumentConflictSnapshot(env.DB, docId, existing));
+  }
+
+  const parentId = body.parent_id !== undefined ? (body.parent_id ? Number(body.parent_id) : null) : existing.parent_id;
+  if (parentId !== existing.parent_id) {
+    // Where a document sits decides what deleting the one above takes with it.
+    if (user.role === 'guest' && existing.created_by !== user.id) {
+      return error('ゲストは他のメンバーが作成したドキュメントを移動できません', 403);
+    }
+    const problem = parentId === null ? null : await parentProblem(env.DB, project.id, parentId, docId);
+    if (problem) return error(problem, 400);
+  }
+
+  const now = nextUpdatedAt(existing.updated_at);
+  const whereClause = expectedUpdatedAt !== null ? 'WHERE id = ? AND updated_at = ?' : 'WHERE id = ?';
+  const binds: unknown[] = [
+    body.title !== undefined ? String(body.title).trim() || existing.title : existing.title,
+    body.content !== undefined ? String(body.content) : existing.content,
+    body.icon !== undefined ? String(body.icon) : existing.icon,
+    parentId,
+    user.id,
+    now,
+    docId,
+  ];
+  if (expectedUpdatedAt !== null) binds.push(expectedUpdatedAt);
+
+  const updated = await env.DB.prepare(
+    `UPDATE documents SET title = ?, content = ?, icon = ?, parent_id = ?, updated_by = ?, updated_at = ? ${whereClause} RETURNING *`
+  )
+    .bind(...binds)
+    .first<DocumentRow>();
+  if (!updated) {
+    return conflict(await loadDocumentConflictSnapshot(env.DB, docId, existing));
+  }
+  await upsertSearchIndex(env.DB, {
+    entityType: 'document',
+    entityId: updated.id,
+    projectId: project.id,
+    title: updated.title,
+    body: updated.content || '',
+    updatedAt: updated.updated_at,
+  });
+  return json({ document: updated });
+});
+
+export const DELETE = defineHandler(async (c) => {
+  const id = digitsParam(c, 'id');
+  if (id === null) return projectFallback(c);
+  const { env } = apiContext(c);
+  const { denied, user, project } = await requireProject(c);
+  if (denied) return denied;
+  const docId = Number(id);
+  if (!docId) return apiNotFound(c);
+
+  const existing = await env.DB.prepare('SELECT id, created_by FROM documents WHERE id = ? AND project_id = ?')
+    .bind(docId, project.id)
+    .first<Pick<DocumentRow, 'id' | 'created_by'>>();
+  if (!existing) return error('ドキュメントが見つかりません', 404);
+  if (user.role === 'guest' && existing.created_by !== user.id) {
+    return error('ゲストは他のメンバーが作成したドキュメントを削除できません', 403);
+  }
+  if (user.role !== 'guest') {
+    await env.DB.prepare('DELETE FROM documents WHERE id = ? AND project_id = ?').bind(docId, project.id).run();
+  } else if (!(await deleteAsGuest(env.DB, docId, user.id))) {
+    return error('配下に他のメンバーが作成したドキュメントがあるため、ゲストは削除できません', 403);
+  }
+  await pruneProjectDocumentSearchIndex(env.DB, project.id);
+  return json({ ok: true });
+});

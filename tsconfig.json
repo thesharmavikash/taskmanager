@@ -1,0 +1,33 @@
+{
+  "extends": "./.void/tsconfig.json",
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2023"],
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "types": ["void/env", "vite/client", "node", "bun"]
+  },
+  "include": [
+    "server",
+    "routes",
+    "middleware",
+    "email",
+    "crons",
+    "spec",
+    "cli",
+    "db",
+    "scripts",
+    "lint",
+    "tests",
+    "env.ts",
+    "void.config.ts",
+    "vite.config.ts"
+  ]
+}
